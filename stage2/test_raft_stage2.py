@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -63,35 +62,13 @@ class RunningNode:
 
 
 class RaftStage2Test(unittest.TestCase):
-    def test_stage1_state_file_is_loaded_as_an_empty_log(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            data_dir = Path(temporary)
-            (data_dir / "state.json").write_text(
-                json.dumps({"current_term": 7, "voted_for": "node2"}),
-                encoding="utf-8",
-            )
-            config = NodeConfig(
-                node_id="node1",
-                host="127.0.0.1",
-                port=0,
-                peers={"node2": "http://127.0.0.1:10002"},
-                data_dir=data_dir,
-            )
-
-            node = RaftNode(config)
-
-            self.assertEqual(7, node.status()["term"])
-            self.assertEqual("node2", node.status()["voted_for"])
-            self.assertEqual([], node.log_view()["entries"])
-
-    def test_follower_replaces_conflicting_tail_and_persists_log(self) -> None:
+    def test_follower_replaces_conflicting_tail_in_memory(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             config = NodeConfig(
                 node_id="node1",
                 host="127.0.0.1",
                 port=0,
                 peers={"node2": "http://127.0.0.1:10002"},
-                data_dir=Path(temporary),
             )
             node = RaftNode(config)
 
@@ -127,7 +104,8 @@ class RaftStage2Test(unittest.TestCase):
             )
 
             restarted = RaftNode(config)
-            view = restarted.log_view()
+            view = node.log_view()
+            self.assertEqual(0, restarted.log_view()["last_index"])
             self.assertEqual(2, view["last_index"])
             self.assertEqual(1, view["commit_index"])
             self.assertEqual({"value": "C"}, view["entries"][1]["command"])
@@ -139,7 +117,6 @@ class RaftStage2Test(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 peers={"node2": "http://127.0.0.1:10002"},
-                data_dir=Path(temporary),
             )
             node = RaftNode(config)
             node.handle_append_entries(
@@ -177,11 +154,11 @@ class RaftStage2Test(unittest.TestCase):
                     host="127.0.0.1",
                     port=port,
                     peers={key: value for key, value in urls.items() if key != node_id},
-                    data_dir=Path(temporary) / node_id,
                     election_timeout_min=0.25,
                     election_timeout_max=0.5,
                     heartbeat_interval=0.06,
                     rpc_timeout=0.15,
+                    append_entries_batch_size=1,
                 )
                 for node_id, port in zip(ids, ports)
             ]
@@ -243,6 +220,7 @@ class RaftStage2Test(unittest.TestCase):
                 self.assertEqual(3, body["commit_index"])
 
                 restarted = RunningNode(offline_config, seed=20)
+                self.assertEqual([], restarted.node.log_view()["entries"])
                 restarted.start()
                 running.append(restarted)
                 wait_until(
@@ -256,6 +234,16 @@ class RaftStage2Test(unittest.TestCase):
                         for entry in restarted.node.log_view()["entries"]
                     ],
                 )
+                expected = [{"op": "first"}, {"op": "second"}, {"op": "third"}]
+                wait_until(lambda: all(
+                    item.node.status()["state_machine"]["commands"] == expected
+                    for item in running
+                ))
+                code, state = request_json(urls[leader.node.config.node_id] + "/status")
+                self.assertEqual(200, code)
+                self.assertEqual(expected, state["state_machine"]["commands"])
+                self.assertEqual(3, state["log"]["last_applied"])
+                self.assertEqual({"mode": "memory", "persistent": False}, state["storage"])
             finally:
                 for item in running:
                     item.stop()

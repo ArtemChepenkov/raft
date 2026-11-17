@@ -6,10 +6,10 @@
     "node1": "http://127.0.0.1:8101",
     "node2": "http://127.0.0.1:8102"
   },
-  "data_dir": "../../.raft-data/node3",
   "election_timeout_min": 1.5,
   "election_timeout_max": 3.0,
   "heartbeat_interval": 0.5,
-  "rpc_timeout": 0.7
+  "rpc_timeout": 0.7,
+  "append_entries_batch_size": 100
 }
 

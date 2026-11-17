@@ -8,7 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from .node import CommitTimeoutError, NotLeaderError, RaftNode
+from .client_api import ClientAPI
+from .node import RaftNode
+from .rpc_api import RaftRPCAPI
 
 MAX_REQUEST_BYTES = 1024 * 1024
 
@@ -20,6 +22,7 @@ class RaftHTTPServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], node: RaftNode) -> None:
         super().__init__(address, RaftRequestHandler)
         self.raft_node = node
+        self.routes = {**ClientAPI(node).routes(), **RaftRPCAPI(node).routes()}
 
 
 class RaftRequestHandler(BaseHTTPRequestHandler):
@@ -27,75 +30,22 @@ class RaftRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:
-        path = urlsplit(self.path).path
-        if path in ("/", "/status"):
-            self._send_json(HTTPStatus.OK, self.server.raft_node.status())
-            return
-        if path in ("/log", "/log/entries"):
-            self._send_json(HTTPStatus.OK, self.server.raft_node.log_view())
-            return
-        if path == "/health":
-            self._send_json(
-                HTTPStatus.OK,
-                {"status": "ok", "node_id": self.server.raft_node.config.node_id},
-            )
-            return
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": "route not found"})
+        self._dispatch("GET")
 
     def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def _dispatch(self, method: str) -> None:
+        handler = self.server.routes.get((method, urlsplit(self.path).path))
+        if handler is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "route not found"})
+            return
         try:
-            payload = self._read_json_object()
-            path = urlsplit(self.path).path
-            if path == "/raft/request-vote":
-                response = self.server.raft_node.handle_request_vote(payload)
-                status = HTTPStatus.OK
-            elif path == "/raft/append-entries":
-                response = self.server.raft_node.handle_append_entries(payload)
-                status = HTTPStatus.OK
-            elif path == "/log/entries":
-                commands = self._commands_from_payload(payload)
-                timeout = payload.get("timeout_seconds", 5.0)
-                response = self.server.raft_node.append_commands(
-                    commands, timeout=timeout
-                )
-                status = HTTPStatus.CREATED
-            else:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "route not found"})
-                return
+            payload = self._read_json_object() if method == "POST" else {}
+            status, response = handler(payload)
             self._send_json(status, response)
-        except NotLeaderError as exc:
-            self._send_json(
-                HTTPStatus.CONFLICT,
-                {
-                    "error": "not_leader",
-                    "leader_id": exc.leader_id,
-                    "leader_url": exc.leader_url,
-                },
-            )
-        except CommitTimeoutError as exc:
-            self._send_json(
-                HTTPStatus.GATEWAY_TIMEOUT,
-                {
-                    "error": "commit_timeout",
-                    "first_index": exc.first_index,
-                    "last_index": exc.last_index,
-                },
-            )
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-
-    @staticmethod
-    def _commands_from_payload(payload: dict[str, Any]) -> list[Any]:
-        has_command = "command" in payload
-        has_commands = "commands" in payload
-        if has_command == has_commands:
-            raise ValueError("provide exactly one of command or commands")
-        if has_command:
-            return [payload["command"]]
-        commands = payload["commands"]
-        if not isinstance(commands, list) or not commands:
-            raise ValueError("commands must be a non-empty list")
-        return commands
 
     def _read_json_object(self) -> dict[str, Any]:
         content_type = self.headers.get_content_type()

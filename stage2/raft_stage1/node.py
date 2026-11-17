@@ -9,13 +9,14 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .config import NodeConfig
-from .storage import StableStateStore
+from .state_machine import CommandStateMachine
 
 LOGGER = logging.getLogger(__name__)
 
@@ -40,6 +41,13 @@ class CommitTimeoutError(TimeoutError):
         self.last_index = last_index
 
 
+@dataclass(frozen=True)
+class Proposal:
+    term: int
+    first_index: int
+    last_index: int
+
+
 class RaftNode:
     """A small educational Raft node with election and log replication."""
 
@@ -54,7 +62,6 @@ class RaftNode:
         self.config = config
         self._clock = clock
         self._random = random_source or random.Random()
-        self._store = StableStateStore(config.data_dir)
         self._lock = threading.RLock()
         self._commit_condition = threading.Condition(self._lock)
         self._stopped = threading.Event()
@@ -62,12 +69,11 @@ class RaftNode:
         self._timer_thread: threading.Thread | None = None
         self._executor: ThreadPoolExecutor | None = None
 
-        (
-            self._current_term,
-            self._voted_for,
-            self._log,
-            self._commit_index,
-        ) = self._store.load()
+        self._current_term = 0
+        self._voted_for: str | None = None
+        self._log: list[dict[str, Any]] = []
+        self._commit_index = 0
+        self._state_machine = CommandStateMachine()
         self._role = Role.FOLLOWER
         self._leader_id: str | None = None
         self._votes_received: set[str] = set()
@@ -154,7 +160,6 @@ class RaftNode:
             self._last_election_at = now
             self._elections_started += 1
             self._reset_election_deadline_locked()
-            self._save_stable_state_locked()
             LOGGER.info(
                 "%s: начинает выборы term=%s и голосует за себя",
                 self.config.node_id,
@@ -280,8 +285,6 @@ class RaftNode:
         self._match_index.clear()
         self._next_heartbeat_at = float("inf")
         self._reset_election_deadline_locked()
-        if term_changed:
-            self._save_stable_state_locked()
         self._commit_condition.notify_all()
 
     def _broadcast_heartbeat(self) -> None:
@@ -325,7 +328,9 @@ class RaftNode:
                     next_index = max(1, min(next_index, len(self._log) + 1))
                     prev_log_index = next_index - 1
                     prev_log_term = self._term_at_locked(prev_log_index)
-                    entries = copy.deepcopy(self._log[next_index - 1 :])
+                    batch_end = next_index - 1 + self.config.append_entries_batch_size
+                    entries = copy.deepcopy(self._log[next_index - 1 : batch_end])
+                    sent_last_index = prev_log_index + len(entries)
                     leader_commit = self._commit_index
                     if entries:
                         self._append_entries_sent += 1
@@ -372,10 +377,14 @@ class RaftNode:
                     if (
                         self._role is not Role.LEADER
                         or self._current_term != leader_term
+                        or response_term != leader_term
                     ):
                         return
                     if success:
-                        acknowledged = max(0, min(match_index, len(self._log)))
+                        # A response can only acknowledge the prefix just sent.
+                        if match_index != sent_last_index:
+                            return
+                        acknowledged = match_index
                         self._match_index[peer_id] = max(
                             self._match_index.get(peer_id, 0), acknowledged
                         )
@@ -401,59 +410,55 @@ class RaftNode:
                 if self._replication_inflight.get(peer_id) == leader_term:
                     self._replication_inflight.pop(peer_id, None)
 
-    def append_commands(
-        self, commands: list[Any], *, timeout: float = 5.0
-    ) -> dict[str, Any]:
-        if not isinstance(commands, list) or not commands:
-            raise ValueError("commands must be a non-empty list")
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or timeout <= 0
-        ):
-            raise ValueError("timeout must be a positive number")
-        safe_commands = [self._json_copy(command) for command in commands]
-
+    def propose_commands(self, commands: list[Any]) -> Proposal:
+        """Append a validated client batch; the timer owns network replication."""
+        if not commands:
+            raise ValueError("commands must be non-empty")
         with self._commit_condition:
             if self._stopped.is_set() or self._role is not Role.LEADER:
                 raise self._not_leader_error_locked()
             term = self._current_term
             first_index = len(self._log) + 1
-            for command in safe_commands:
-                self._log.append({"term": term, "command": command})
+            for command in commands:
+                self._log.append({"term": term, "command": copy.deepcopy(command)})
             last_index = len(self._log)
-            self._save_stable_state_locked()
             LOGGER.info(
                 "%s: добавил записи %s..%s в term=%s",
-                self.config.node_id,
-                first_index,
-                last_index,
-                term,
+                self.config.node_id, first_index, last_index, term,
             )
-            self._advance_commit_index_locked()
+            # A singleton already has its majority. No RPC response will arrive.
+            if self.config.cluster_size == 1:
+                self._commit_to_locked(last_index)
+            # The timer notices this within its next tick (about 20 ms).
+            self._next_heartbeat_at = self._clock()
+            return Proposal(term, first_index, last_index)
 
-        self._broadcast_append_entries()
-
-        deadline = self._clock() + float(timeout)
+    def wait_for_commit(self, proposal: Proposal, *, timeout: float) -> dict[str, Any]:
+        deadline = self._clock() + timeout
         with self._commit_condition:
-            while self._commit_index < last_index:
+            while True:
+                # Do not report success for a replacement entry at the same index.
                 if (
                     self._stopped.is_set()
                     or self._role is not Role.LEADER
-                    or self._current_term != term
+                    or self._current_term != proposal.term
                 ):
                     raise self._not_leader_error_locked()
+                if self._commit_index >= proposal.last_index:
+                    return {
+                        "term": proposal.term,
+                        "first_index": proposal.first_index,
+                        "last_index": proposal.last_index,
+                        "commit_index": self._commit_index,
+                        "last_applied": self._state_machine.last_applied,
+                        "entries": self._entry_views_locked(
+                            proposal.first_index, proposal.last_index
+                        ),
+                    }
                 remaining = deadline - self._clock()
                 if remaining <= 0:
-                    raise CommitTimeoutError(first_index, last_index)
+                    raise CommitTimeoutError(proposal.first_index, proposal.last_index)
                 self._commit_condition.wait(remaining)
-            return {
-                "term": term,
-                "first_index": first_index,
-                "last_index": last_index,
-                "commit_index": self._commit_index,
-                "entries": self._entry_views_locked(first_index, last_index),
-            }
 
     def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         request = Request(
@@ -512,7 +517,6 @@ class RaftNode:
                 self._voted_for = candidate_id
                 self._leader_id = None
                 self._reset_election_deadline_locked()
-                self._save_stable_state_locked()
                 LOGGER.info(
                     "%s: голосует за %s в term=%s",
                     self.config.node_id,
@@ -599,6 +603,8 @@ class RaftNode:
             offset = 0
             while offset < len(entries) and entry_index <= len(self._log):
                 if self._term_at_locked(entry_index) != entries[offset]["term"]:
+                    if entry_index <= self._commit_index:
+                        raise ValueError("cannot overwrite a committed entry")
                     del self._log[entry_index - 1 :]
                     self._log.extend(copy.deepcopy(entries[offset:]))
                     log_changed = True
@@ -609,14 +615,9 @@ class RaftNode:
                 self._log.extend(copy.deepcopy(entries[offset:]))
                 log_changed = True
 
-            commit_changed = False
-            new_commit_index = min(leader_commit, len(self._log))
-            if new_commit_index > self._commit_index:
-                self._commit_index = new_commit_index
-                commit_changed = True
-
-            if log_changed or commit_changed:
-                self._save_stable_state_locked()
+            # A partial batch confirms only this prefix, not a leftover local tail.
+            match_index = prev_log_index + len(entries)
+            self._commit_to_locked(min(leader_commit, match_index))
             if log_changed:
                 LOGGER.info(
                     "%s: журнал обновлён до index=%s лидером %s",
@@ -624,10 +625,7 @@ class RaftNode:
                     len(self._log),
                     leader_id,
                 )
-            if commit_changed:
-                self._commit_condition.notify_all()
 
-            match_index = prev_log_index + len(entries)
             return {
                 "term": self._current_term,
                 "success": True,
@@ -643,6 +641,7 @@ class RaftNode:
                 "leader_id": self._leader_id,
                 "commit_index": self._commit_index,
                 "last_index": len(self._log),
+                "last_applied": self._state_machine.last_applied,
                 "entries": self._entry_views_locked(1, len(self._log)),
             }
 
@@ -669,6 +668,12 @@ class RaftNode:
                 "cluster_size": self.config.cluster_size,
                 "quorum": self.config.quorum,
                 "running": not self._stopped.is_set(),
+                "storage": {"mode": "memory", "persistent": False},
+                "state_machine": self._state_machine.snapshot(),
+                "replication": {
+                    "batch_size": self.config.append_entries_batch_size,
+                    "inflight": dict(self._replication_inflight),
+                },
                 "uptime_seconds": round(now - self._started_at, 3),
                 "election_timeout_remaining_seconds": (
                     None if deadline_remaining is None else round(deadline_remaining, 3)
@@ -687,6 +692,9 @@ class RaftNode:
                     "last_term": self._last_log_term_locked(),
                     "commit_index": self._commit_index,
                     "entry_count": len(self._log),
+                    "last_applied": self._state_machine.last_applied,
+                    "uncommitted_count": len(self._log) - self._commit_index,
+                    "unapplied_count": self._commit_index - self._state_machine.last_applied,
                     "next_index": dict(self._next_index),
                     "match_index": dict(self._match_index),
                 },
@@ -709,9 +717,7 @@ class RaftNode:
                 1 for match_index in self._match_index.values() if match_index >= index
             )
             if replicated >= self.config.quorum:
-                self._commit_index = index
-                self._save_stable_state_locked()
-                self._commit_condition.notify_all()
+                self._commit_to_locked(index)
                 LOGGER.info(
                     "%s: журнал подтверждён до index=%s",
                     self.config.node_id,
@@ -719,6 +725,15 @@ class RaftNode:
                 )
                 return True
         return False
+
+    def _commit_to_locked(self, index: int) -> None:
+        if index <= self._commit_index:
+            return
+        self._commit_index = index
+        while self._state_machine.last_applied < self._commit_index:
+            next_index = self._state_machine.last_applied + 1
+            self._state_machine.apply(next_index, self._log[next_index - 1]["command"])
+        self._commit_condition.notify_all()
 
     def _last_log_term_locked(self) -> int:
         return self._log[-1]["term"] if self._log else 0
@@ -736,6 +751,7 @@ class RaftNode:
                     "term": entry["term"],
                     "command": copy.deepcopy(entry["command"]),
                     "committed": index <= self._commit_index,
+                    "applied": index <= self._state_machine.last_applied,
                 }
             )
         return result
@@ -745,14 +761,6 @@ class RaftNode:
             self.config.peers.get(self._leader_id) if self._leader_id is not None else None
         )
         return NotLeaderError(self._leader_id, leader_url)
-
-    def _save_stable_state_locked(self) -> None:
-        self._store.save(
-            self._current_term,
-            self._voted_for,
-            self._log,
-            self._commit_index,
-        )
 
     @staticmethod
     def _validated_wire_entries(value: Any) -> list[dict[str, Any]]:

@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from urllib.request import urlopen
 
 from raft_stage1.api import RaftHTTPServer
@@ -60,7 +59,6 @@ class RaftStage1Test(unittest.TestCase):
                     "node2": "http://127.0.0.1:10002",
                     "node3": "http://127.0.0.1:10003",
                 },
-                data_dir=Path(temporary),
             )
             node = RaftNode(config, clock=lambda: now[0], random_source=random.Random(1))
             node._stopped.clear()
@@ -83,7 +81,7 @@ class RaftStage1Test(unittest.TestCase):
             self.assertEqual("follower", node.status()["role"])
             self.assertEqual("node2", node.status()["leader_id"])
 
-    def test_vote_is_persisted_and_only_one_candidate_gets_it(self) -> None:
+    def test_vote_is_kept_in_memory_and_only_one_candidate_gets_it(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             config = NodeConfig(
                 node_id="node1",
@@ -93,7 +91,6 @@ class RaftStage1Test(unittest.TestCase):
                     "node2": "http://127.0.0.1:10002",
                     "node3": "http://127.0.0.1:10003",
                 },
-                data_dir=Path(temporary),
             )
             node = RaftNode(config)
             with self.assertLogs("raft_stage1.node", level="INFO") as captured:
@@ -117,8 +114,10 @@ class RaftStage1Test(unittest.TestCase):
 
             self.assertEqual({"term": 4, "vote_granted": True}, first)
             self.assertEqual({"term": 4, "vote_granted": False}, second)
-            self.assertEqual(4, restarted.status()["term"])
-            self.assertEqual("node2", restarted.status()["voted_for"])
+            self.assertEqual(4, node.status()["term"])
+            self.assertEqual(0, restarted.status()["term"])
+            self.assertEqual("node2", node.status()["voted_for"])
+            self.assertIsNone(restarted.status()["voted_for"])
             output = "\n".join(captured.output)
             self.assertIn("получил запрос голоса от node2", output)
             self.assertIn("голосует за node2", output)
@@ -140,7 +139,6 @@ class RaftStage1Test(unittest.TestCase):
                         host="127.0.0.1",
                         port=port,
                         peers={key: value for key, value in urls.items() if key != node_id},
-                        data_dir=Path(temporary) / node_id,
                         election_timeout_min=0.25,
                         election_timeout_max=0.5,
                         heartbeat_interval=0.06,

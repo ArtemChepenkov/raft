@@ -14,7 +14,7 @@ from .node import RaftNode
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the stage-1 Raft node (election + status REST API)."
+        description="Run the in-memory stage-2 Raft node (election + replication + REST API)."
     )
     parser.add_argument("--config", required=True, help="path to a node JSON config")
     parser.add_argument(

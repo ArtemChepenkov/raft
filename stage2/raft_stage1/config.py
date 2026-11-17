@@ -1,4 +1,4 @@
-"""Configuration loading and validation for the stage-1 Raft node."""
+"""Configuration loading and validation for the in-memory stage-2 Raft node."""
 
 from __future__ import annotations
 
@@ -19,11 +19,11 @@ class NodeConfig:
     host: str
     port: int
     peers: dict[str, str]
-    data_dir: Path
     election_timeout_min: float = 1.5
     election_timeout_max: float = 3.0
     heartbeat_interval: float = 0.5
     rpc_timeout: float = 0.7
+    append_entries_batch_size: int = 100
 
     @property
     def cluster_size(self) -> int:
@@ -57,6 +57,13 @@ class NodeConfig:
         if self.rpc_timeout <= 0:
             raise ConfigError("rpc_timeout must be positive")
 
+        if (
+            isinstance(self.append_entries_batch_size, bool)
+            or not isinstance(self.append_entries_batch_size, int)
+            or self.append_entries_batch_size <= 0
+        ):
+            raise ConfigError("append_entries_batch_size must be a positive integer")
+
         for peer_id, peer_url in self.peers.items():
             if not peer_id.strip():
                 raise ConfigError("peer ids must be non-empty strings")
@@ -80,7 +87,7 @@ def _number(data: dict[str, Any], key: str, default: float) -> float:
 
 
 def load_config(path: str | Path) -> NodeConfig:
-    """Load a JSON config. Relative data_dir paths are based on the config file."""
+    """Load a JSON config for an in-memory node."""
 
     config_path = Path(path).resolve()
     try:
@@ -93,7 +100,7 @@ def load_config(path: str | Path) -> NodeConfig:
     if not isinstance(raw, dict):
         raise ConfigError("config root must be a JSON object")
 
-    missing = [key for key in ("id", "host", "port", "peers", "data_dir") if key not in raw]
+    missing = [key for key in ("id", "host", "port", "peers") if key not in raw]
     if missing:
         raise ConfigError("missing config fields: %s" % ", ".join(missing))
     if not isinstance(raw["id"], str) or not isinstance(raw["host"], str):
@@ -105,23 +112,16 @@ def load_config(path: str | Path) -> NodeConfig:
         for key, value in raw["peers"].items()
     ):
         raise ConfigError("peers must be an object mapping node ids to HTTP URLs")
-    if not isinstance(raw["data_dir"], str) or not raw["data_dir"].strip():
-        raise ConfigError("data_dir must be a non-empty string")
-
-    data_dir = Path(raw["data_dir"])
-    if not data_dir.is_absolute():
-        data_dir = config_path.parent / data_dir
-
     config = NodeConfig(
         node_id=raw["id"],
         host=raw["host"],
         port=raw["port"],
         peers={key: value.rstrip("/") for key, value in raw["peers"].items()},
-        data_dir=data_dir.resolve(),
         election_timeout_min=_number(raw, "election_timeout_min", 1.5),
         election_timeout_max=_number(raw, "election_timeout_max", 3.0),
         heartbeat_interval=_number(raw, "heartbeat_interval", 0.5),
         rpc_timeout=_number(raw, "rpc_timeout", 0.7),
+        append_entries_batch_size=raw.get("append_entries_batch_size", 100),
     )
     config.validate()
     return config
