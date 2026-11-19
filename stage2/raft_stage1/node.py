@@ -551,6 +551,19 @@ class RaftNode:
         leader_commit = self._required_non_negative_int(request, "leader_commit")
         entries = self._validated_wire_entries(request.get("entries"))
 
+        if entries:
+            LOGGER.info(
+                "%s: получил AppendEntries от %s: term=%s, prev_log_index=%s, "
+                "prev_log_term=%s, leader_commit=%s, entries=%s",
+                self.config.node_id,
+                leader_id,
+                term,
+                prev_log_index,
+                prev_log_term,
+                leader_commit,
+                entries,
+            )
+
         with self._commit_condition:
             if term < self._current_term:
                 return {
