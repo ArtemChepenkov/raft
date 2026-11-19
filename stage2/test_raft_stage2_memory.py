@@ -4,8 +4,10 @@ import unittest
 from unittest.mock import patch
 
 from raft_stage1.client import CommandService
+from raft_stage1.client_api import ClientAPI
 from raft_stage1.config import ConfigError, NodeConfig
 from raft_stage1.node import CommitTimeoutError, NotLeaderError, RaftNode
+from raft_stage1.state_machine import CommandStateMachine
 from test_raft_stage2 import RunningNode, request_json, wait_until
 
 
@@ -32,6 +34,52 @@ def append(node, entries, *, term=3, prev=0, prev_term=0, commit=0):
 
 
 class MemoryReplicationTest(unittest.TestCase):
+    def test_command_results_are_scoped_to_request_and_detached(self):
+        node = make_node()
+        make_leader(node)
+        service = CommandService(node)
+        first = service.append_commands(["earlier"])
+        commands = [{"operation": "set", "key": "name", "value": "Artem"}, None]
+        second = service.append_commands(commands)
+        self.assertEqual([1], [r["index"] for r in first["results"]])
+        self.assertEqual([2, 3], [r["index"] for r in second["results"]])
+        for result in second["results"]:
+            self.assertEqual("recorded_only", result["status"])
+            self.assertIsNone(result["result"])
+            self.assertIn("Прикладное действие не выполнялось.", result["message"])
+        self.assertEqual(["earlier", *commands], node.status()["state_machine"]["commands"])
+        second["results"][0]["status"] = "changed by caller"
+        second["results"].clear()
+        with node._lock:
+            self.assertEqual("recorded_only", node._state_machine.results_for(2, 3)[0]["status"])
+
+    def test_state_machine_produces_results_only_after_apply(self):
+        machine = CommandStateMachine()
+        with self.assertRaises(ValueError):
+            machine.results_for(1, 1)
+        outcome = machine.apply(1, {"op": "delete", "key": "name"})
+        self.assertEqual("recorded_only", outcome["status"])
+        outcome["status"] = "changed by caller"
+        self.assertEqual("recorded_only", machine.results_for(1, 1)[0]["status"])
+        with self.assertRaises(ValueError):
+            machine.apply(1, "duplicate")
+        with self.assertRaises(ValueError):
+            machine.results_for(1, 2)
+
+    def test_client_errors_do_not_claim_an_application_result(self):
+        follower = make_node()
+        status, response = ClientAPI(follower).append({"command": "A"})
+        self.assertEqual(409, status)
+        self.assertNotIn("results", response)
+        leader = make_node(peers={"node2": "http://127.0.0.1:1"})
+        make_leader(leader)
+        status, response = ClientAPI(leader).append({
+            "command": "A", "timeout_seconds": 0.02,
+        })
+        self.assertEqual(504, status)
+        self.assertNotIn("results", response)
+        self.assertEqual([], leader.status()["state_machine"]["commands"])
+
     def test_singleton_commits_and_applies_without_rpc_or_disk(self):
         node = make_node()
         make_leader(node)
@@ -150,11 +198,24 @@ class MemoryReplicationTest(unittest.TestCase):
             )
             self.assertEqual(201, code)
             self.assertEqual(2, result["last_applied"])
+            self.assertEqual([1, 2], [r["index"] for r in result["results"]])
+            self.assertTrue(all(r["status"] == "recorded_only" for r in result["results"]))
+            self.assertTrue(all(r["result"] is None for r in result["results"]))
+            # The single-command form also returns the actual state-machine outcome.
+            code, result = request_json(
+                url + "/log/entries", method="POST",
+                payload={"command": {"operation": "set", "key": "name", "value": "Artem"}},
+            )
+            self.assertEqual(201, code)
+            self.assertEqual(1, len(result["results"]))
+            self.assertEqual(3, result["results"][0]["index"])
+            self.assertEqual("recorded_only", result["results"][0]["status"])
+            self.assertIn("Прикладное действие не выполнялось.", result["results"][0]["message"])
             self.assertEqual(404, request_json(url + "/unknown")[0])
             self.assertEqual(400, request_json(
                 url + "/raft/append-entries", method="POST", payload={"command": "C"}
             )[0])
-            self.assertEqual(["A", "B"],
+            self.assertEqual(["A", "B", {"operation": "set", "key": "name", "value": "Artem"}],
                              request_json(url + "/status")[1]["state_machine"]["commands"])
         finally:
             running.stop()

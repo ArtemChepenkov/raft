@@ -454,6 +454,9 @@ class RaftNode:
                         "entries": self._entry_views_locked(
                             proposal.first_index, proposal.last_index
                         ),
+                        "results": self._state_machine.results_for(
+                            proposal.first_index, proposal.last_index
+                        ),
                     }
                 remaining = deadline - self._clock()
                 if remaining <= 0:
