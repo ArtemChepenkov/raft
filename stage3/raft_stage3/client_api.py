@@ -32,7 +32,8 @@ class ClientAPI:
         try:
             return HTTPStatus.OK, operation(*args)
         except NotLeaderError as exc:
-            return HTTPStatus.CONFLICT, {"error": "not_leader",
+            status = HTTPStatus.TEMPORARY_REDIRECT if exc.leader_url else HTTPStatus.SERVICE_UNAVAILABLE
+            return status, {"error": "not_leader",
                 "leader_id": exc.leader_id, "leader_url": exc.leader_url}
         except CommitTimeoutError as exc:
             return HTTPStatus.GATEWAY_TIMEOUT, {"error": "commit_timeout",

@@ -6,10 +6,10 @@
     "node1": "http://127.0.0.1:8101",
     "node3": "http://127.0.0.1:8103"
   },
-  "election_timeout_min": 1.5,
-  "election_timeout_max": 3.0,
-  "heartbeat_interval": 0.5,
-  "rpc_timeout": 0.7,
+  "election_timeout_min": 0.8,
+  "election_timeout_max": 1.6,
+  "heartbeat_interval": 0.15,
+  "rpc_timeout": 2,
   "append_entries_batch_size": 100
 }
 

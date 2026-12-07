@@ -20,10 +20,10 @@ class NodeConfig:
     host: str
     port: int
     peers: dict[str, str]
-    election_timeout_min: float = 1.5
-    election_timeout_max: float = 3.0
-    heartbeat_interval: float = 0.5
-    rpc_timeout: float = 0.7
+    election_timeout_min: float = 0.8
+    election_timeout_max: float = 1.6
+    heartbeat_interval: float = 0.15
+    rpc_timeout: float = 2.0
     append_entries_batch_size: int = 100
 
     @property
@@ -123,10 +123,10 @@ def load_config(path: str | Path) -> NodeConfig:
         host=raw["host"],
         port=raw["port"],
         peers={key: value.rstrip("/") for key, value in raw["peers"].items()},
-        election_timeout_min=_number(raw, "election_timeout_min", 1.5),
-        election_timeout_max=_number(raw, "election_timeout_max", 3.0),
-        heartbeat_interval=_number(raw, "heartbeat_interval", 0.5),
-        rpc_timeout=_number(raw, "rpc_timeout", 0.7),
+        election_timeout_min=_number(raw, "election_timeout_min", 0.8),
+        election_timeout_max=_number(raw, "election_timeout_max", 1.6),
+        heartbeat_interval=_number(raw, "heartbeat_interval", 0.15),
+        rpc_timeout=_number(raw, "rpc_timeout", 2.0),
         append_entries_batch_size=raw.get("append_entries_batch_size", 100),
     )
     config.validate()

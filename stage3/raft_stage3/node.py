@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .config import NodeConfig
-from .state_machine import KeyValueStateMachine, validate_command, MAX_BATCH_BYTES
+from .state_machine import KeyValueStateMachine, validate_command, MAX_BATCH_BYTES, TARGET_BATCH_BYTES
 
 LOGGER = logging.getLogger(__name__)
 
@@ -98,6 +98,13 @@ class RaftNode:
             if self._timer_thread is not None:
                 return
             self._stopped.clear()
+            self._role = Role.FOLLOWER
+            self._leader_id = None
+            self._replication_inflight.clear()
+            self._next_index.clear()
+            self._match_index.clear()
+            self._next_heartbeat_at = float("inf")
+            self._reset_election_deadline_locked()
             self._executor = ThreadPoolExecutor(
                 max_workers=max(4, len(self.config.peers) * 2),
                 thread_name_prefix="raft-rpc-%s" % self.config.node_id,
@@ -112,6 +119,8 @@ class RaftNode:
     def stop(self) -> None:
         self._stopped.set()
         with self._commit_condition:
+            self._role = Role.FOLLOWER
+            self._leader_id = None
             timer_thread = self._timer_thread
             executor = self._executor
             self._timer_thread = None
@@ -182,14 +191,13 @@ class RaftNode:
                     self.config.node_id,
                     election_term,
                 )
-                executor.submit(
-                    self._request_vote_from_peer,
-                    peer_id,
-                    peer_url,
-                    election_term,
-                    last_log_index,
-                    last_log_term,
-                )
+                try:
+                    executor.submit(
+                        self._request_vote_from_peer, peer_id, peer_url,
+                        election_term, last_log_index, last_log_term,
+                    )
+                except RuntimeError:
+                    return
 
     def _request_vote_from_peer(
         self,
@@ -327,16 +335,24 @@ class RaftNode:
                     prev_log_index = next_index - 1
                     prev_log_term = self._term_at_locked(prev_log_index)
                     batch_end = next_index - 1 + self.config.append_entries_batch_size
-                    entries = []
-                    batch_bytes = 2
-                    for entry in self._log[next_index - 1 : batch_end]:
-                        entry_bytes = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
-                        if batch_bytes + entry_bytes > MAX_BATCH_BYTES:
-                            break
-                        entries.append(copy.deepcopy(entry))
-                        batch_bytes += entry_bytes
-                    sent_last_index = prev_log_index + len(entries)
+                    # Log entries are immutable after insertion. Serialize snapshots
+                    # outside the state lock so large values do not starve heartbeats.
+                    candidates = self._log[next_index - 1 : batch_end]
                     leader_commit = self._commit_index
+                entries = []
+                batch_bytes = 2
+                for entry in candidates:
+                    entry_bytes = len(json.dumps(entry, ensure_ascii=True).encode("utf-8")) + 2
+                    if entries and batch_bytes + entry_bytes > TARGET_BATCH_BYTES:
+                        break
+                    if batch_bytes + entry_bytes > MAX_BATCH_BYTES:
+                        raise ValueError("log entry exceeds replication limit")
+                    entries.append(entry)
+                    batch_bytes += entry_bytes
+                sent_last_index = prev_log_index + len(entries)
+                with self._lock:
+                    if self._stopped.is_set() or self._role is not Role.LEADER or self._current_term != leader_term:
+                        return
                     if entries:
                         self._append_entries_sent += 1
                     else:
@@ -390,9 +406,7 @@ class RaftNode:
                         if match_index != sent_last_index:
                             return
                         acknowledged = match_index
-                        self._match_index[peer_id] = max(
-                            self._match_index.get(peer_id, 0), acknowledged
-                        )
+                        self._match_index[peer_id] = acknowledged
                         self._next_index[peer_id] = acknowledged + 1
                         commit_advanced = self._advance_commit_index_locked()
                         if commit_advanced:
@@ -400,6 +414,8 @@ class RaftNode:
                         if self._next_index[peer_id] > len(self._log):
                             return
                     else:
+                        # The peer may have restarted and lost its in-memory log.
+                        self._match_index[peer_id] = 0
                         conflict_index = response.get("conflict_index")
                         if (
                             isinstance(conflict_index, bool)
@@ -472,7 +488,7 @@ class RaftNode:
     def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         request = Request(
             url,
-            data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+            data=json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -567,7 +583,7 @@ class RaftNode:
                 prev_log_index,
                 prev_log_term,
                 leader_commit,
-                entries,
+                len(entries),
             )
 
         with self._commit_condition:

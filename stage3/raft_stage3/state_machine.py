@@ -5,7 +5,8 @@ import copy
 import json
 from typing import Any
 
-MAX_REQUEST_BYTES = 1024 * 1024
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
+TARGET_BATCH_BYTES = 1024 * 1024
 MAX_BATCH_BYTES = MAX_REQUEST_BYTES - 8192
 
 
@@ -17,10 +18,10 @@ def validate_command(command: Any) -> dict:
         if not isinstance(command.get("key"), str) or "value" not in command:
             raise ValueError("key must be a string and value is required")
         value = command["value"]
-        if isinstance(value, bool) or not (
-            value is None or isinstance(value, (str, int, float, list, dict))
+        if not (
+            value is None or isinstance(value, (str, bool, int, float, list, dict))
         ):
-            raise ValueError("value must be string, number, array, object or null")
+            raise ValueError("value must be string, boolean, number, array, object or null")
     elif kind == "NoOp":
         if "read_key" in command and (
             not isinstance(command["read_key"], str) or not command["read_key"]
@@ -28,7 +29,7 @@ def validate_command(command: Any) -> dict:
             raise ValueError("read_key must be a non-empty string")
     else:
         raise ValueError("unknown command type")
-    encoded = json.dumps(command, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    encoded = json.dumps(command, ensure_ascii=True, allow_nan=False).encode("utf-8")
     if len(encoded) + 128 > MAX_BATCH_BYTES:
         raise ValueError("command is too large for replication")
     return json.loads(encoded)

@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 from unittest.mock import patch
 
 from raft_stage3.api import RaftHTTPServer
@@ -29,13 +29,18 @@ def wait_for(predicate, timeout=7):
     raise AssertionError("condition timed out")
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def request(url, payload=None, *, raw=None):
     data = raw if raw is not None else (
         None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     )
     req = Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
-        with urlopen(req, timeout=4) as response:
+        with build_opener(NoRedirect).open(req, timeout=6) as response:
             return response.status, json.loads(response.read())
     except HTTPError as exc:
         return exc.code, json.loads(exc.read())
@@ -187,7 +192,7 @@ class HTTPTest(unittest.TestCase):
         self.url = self.running.url
 
     def test_contract_types_unicode_overwrite_log_and_null(self):
-        values = ["text", 3, 1.25, [1, None, True], {"nested": False}, None]
+        values = [True, False, "text", 3, 1.25, [1, None, True], {"nested": False}, None]
         history = []
         for value in values:
             payload = {"key": "ключ + пробел", "value": value}
@@ -201,7 +206,7 @@ class HTTPTest(unittest.TestCase):
 
     def test_validation_422(self):
         for payload in ({}, {"key": "a"}, {"value": 1}, {"key": 1, "value": 2},
-                        {"key": "a", "value": True}, [], "string",
+                        [], "string",
                         {"key": "a", "value": float("inf")}):
             with self.subTest(payload=payload):
                 code, body = request(self.url + "/query", raw=json.dumps(payload).encode())
@@ -258,7 +263,7 @@ class ClusterTest(unittest.TestCase):
         for follower in followers:
             for path, payload in (("/query", {"key": "x", "value": 1}), ("/query?key=x", None)):
                 code, body = request(follower.url + path, payload)
-                self.assertEqual(409, code)
+                self.assertEqual(307, code)
                 self.assertEqual(leader_node.url, body["leader_url"])
         self.assertEqual(200, request(leader_node.url + "/query", {"key": "x", "value": 1})[0])
         wait_for(lambda: all(n.node.status()["state_machine"]["data"].get("x") == 1
